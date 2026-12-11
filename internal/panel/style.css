@@ -399,6 +399,48 @@ main.content {
 }
 .toolbar .grow { flex: 1 1 auto; }
 
+/* ══ 批量操作条 ════════════════════════════════════════════════════════ */
+.batchbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--accent-soft);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.batchbar .txt { font-weight: 550; }
+.batchbar .txt b { color: var(--accent); }
+.batchbar .grow { flex: 1 1 auto; }
+
+/* 勾选列：窄、居中；移动端卡片化时挪到右上角（见下方响应式块）。 */
+.grid .chk-col { width: 34px; text-align: center; padding-left: 12px; padding-right: 0; }
+.grid .chk-col input { accent-color: var(--accent); cursor: pointer; }
+
+/* 批量导入结果：成功/失败一行一条，失败带原因。 */
+.import-result {
+  margin-top: 12px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font-size: 12.5px;
+}
+.import-result .ir-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--ink-3);
+}
+.import-result .ir-row { padding: 7px 12px; border-bottom: 1px solid var(--line-soft); }
+.import-result .ir-row:last-child { border-bottom: 0; }
+.import-result .ir-row.failed { background: var(--bad-soft); }
+.import-result .ok { color: var(--ok); font-weight: 700; }
+.import-result .bad { color: var(--bad); font-weight: 700; }
+.import-result .err { color: var(--bad); font-size: 12px; margin-top: 2px; padding-left: 18px; }
+
 .search {
   position: relative;
   display: flex;
@@ -1218,6 +1260,16 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
   .acc-cards table.grid td.who::before { display: none; }
   .acc-cards table.grid td.acts { padding-top: 8px; }
   .acc-cards table.grid td.acts::before { display: none; }
+  /* 勾选列不占一行：绝对定位到卡片右上角，和操作按钮分开。 */
+  .acc-cards table.grid td.chk-col {
+    position: absolute;
+    top: 9px;
+    right: 12px;
+    width: auto;
+    padding: 0;
+  }
+  .acc-cards table.grid td.chk-col::before { display: none; }
+  .batchbar { padding: 8px 12px; }
   .acc-cards .rowacts { flex-wrap: wrap; }
   .acc-cards .cred-cell { min-width: 0; }
   .acc-cards .cred-cell .bar { max-width: 180px; }

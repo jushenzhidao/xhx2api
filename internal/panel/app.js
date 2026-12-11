@@ -25,15 +25,16 @@
     logs: [],
     config: null,
     autoRefresh: null,
-    scan: [],
     sms: { verificationID: "" },
     modelsFilter: { q: "", freeOnly: false },
     configView: "form",
-    qr: { id: null, timer: null },
     device: { id: null, timer: null },
     // 账号表的筛选/排序/分页。全是内存态：数据源仍是 overview 快照，
     // 切筛选不发请求，也不改 10 秒轮询节奏。
     accView: { q: "", status: "all", sort: "default", size: 50, page: 1 },
+    // 批量操作选中集合（uid）。只存 uid，跨页/跨筛选保留——「先筛出异常号、
+    // 再逐个勾选」是这个页面最常见的用法，翻页就清空会让人白勾一遍。
+    accSel: new Set(),
   };
 
   // 账号表的 keyed 行缓存：uid → { el, sig }。轮询时按签名做增量更新，
@@ -243,7 +244,7 @@
       await refreshAll();
       const initial = location.hash.slice(1);
       if (initial) await activateTab(initial, false);
-      // ?import=sms / ?import=client 直接打开「添加账号」的对应页
+      // ?import=sms / ?import=device 直接打开「添加账号」的对应页
       // （分享「去加个号」的链接用；也让无头截图能验证弹层里的内容）。
       const params = new URLSearchParams(location.search);
       const wantImport = params.get("import");
@@ -515,6 +516,7 @@
     // data-label 是手机端「卡片化」用的：≤760px 时表头隐藏、每个 td 前面
     // 用 ::before 打出字段名，否则一屏数字看不出哪列是哪列。
     return `<tr data-uid="${esc(a.uid)}">
+      <td class="chk-col"><input type="checkbox" class="acc-chk" data-uid="${esc(a.uid)}" ${state.accSel.has(a.uid) ? "checked" : ""} aria-label="选中 ${esc(a.uid)}"></td>
       <td class="who" data-label="账号">
         <div class="acct-name">${esc(a.nickname || a.uid)}</div>
         <div class="uid">${esc(a.uid)}${a.has_refresh ? "" : " · 无续期令牌"}${a.device_bound === "unbound" ? " · 未绑设备" : ""}</div>
@@ -629,12 +631,14 @@
 
     if (!list.length) {
       accRows.clear();
-      tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
+      tbody.innerHTML = `<tr><td colspan="10"><div class="empty">
         <div class="big">账号池是空的</div>
-        点右上角「添加账号」导入凭证，或用「客户端目录」「手机号」登录。</div></td></tr>`;
+        点右上角「添加账号」批量导入凭证，或用「浏览器授权」「手机号」登录。</div></td></tr>`;
       renderAccChips(list);
       renderAlertBar(list);
       renderAccPager(0, 1, 0, 0);
+      state.accPageUIDs = [];
+      renderBatchBar();
       return;
     }
 
@@ -655,14 +659,23 @@
     renderAccChips(list);
     renderAlertBar(list);
     renderAccPager(total, pages, start, rows.length);
+    // 选中集合自动瘦身：账号被删掉后 uid 不该在批量条里继续计数。
+    const alive = new Set(list.map((a) => a.uid));
+    for (const uid of [...state.accSel]) {
+      if (!alive.has(uid)) state.accSel.delete(uid);
+    }
+    state.accPageUIDs = rows.map((a) => a.uid);
+    renderBatchBar();
 
     if (!rows.length) {
       accRows.clear();
       // 两种空态要分开：「池子空」和「筛选没命中」的下一步动作完全不同。
-      tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
+      tbody.innerHTML = `<tr><td colspan="10"><div class="empty">
         <div class="big">没有匹配的账号</div>
         当前筛选下 ${list.length} 个号里没有命中的。
         <button class="btn mini" id="accClearFilter" type="button">清除筛选</button></div></td></tr>`;
+      state.accPageUIDs = [];
+      renderBatchBar();
       return;
     }
 
@@ -708,6 +721,59 @@
       const next = cursor.nextElementSibling;
       cursor.remove();
       cursor = next;
+    }
+  }
+
+  // ── 批量操作 ────────────────────────────────────────────────────────
+  // 选中集合跨页保留（翻页、切筛选都不清），批量条只在有选中时出现。
+  function renderBatchBar() {
+    const bar = $("#accBatchBar");
+    if (!bar) return;
+    const n = state.accSel.size;
+    bar.hidden = n === 0;
+    const cnt = $("#accSelCount");
+    if (cnt) cnt.textContent = String(n);
+    // 表头全选只反映「当前页是否全选」：跨页的选中集合没有可表达的中间态，
+    // 硬要显示 indeterminate 反而让人以为全池都选了。
+    const all = $("#accCheckAll");
+    if (all) {
+      const page = state.accPageUIDs || [];
+      const picked = page.filter((uid) => state.accSel.has(uid)).length;
+      all.checked = page.length > 0 && picked === page.length;
+      all.indeterminate = picked > 0 && picked < page.length;
+    }
+  }
+
+  const BATCH_LABELS = {
+    enable: "启用", disable: "禁用", pause: "暂停", resume: "恢复",
+    checkin: "签到", balance: "刷新余额", remove: "删除",
+  };
+
+  async function runBatch(action) {
+    const uids = [...state.accSel];
+    if (!uids.length) return;
+    if (action === "remove" && !confirm(`确定删除 ${uids.length} 个账号？凭证会备份到 auths/removed/，误删可从服务器取回。`)) return;
+    const bar = $("#accBatchBar");
+    const btns = bar ? [...bar.querySelectorAll("button[data-batch]")] : [];
+    btns.forEach((b) => { b.disabled = true; });
+    try {
+      const r = await api("/panel/api/accounts/batch", { method: "POST", body: { action, uids } });
+      const failed = (r.results || []).filter((x) => !x.ok);
+      if (action === "remove") {
+        // 成功的从选中集合摘掉；失败的留着，用户能看清是哪些没删掉。
+        (r.results || []).forEach((x) => { if (x.ok) state.accSel.delete(x.uid); });
+      }
+      if (!failed.length) {
+        toast(`${BATCH_LABELS[action] || action}：${r.succeeded} 个已完成`, "ok");
+      } else {
+        const first = failed[0];
+        toast(`${BATCH_LABELS[action] || action}：成功 ${r.succeeded} / ${r.total}，首个失败 ${first.uid}：${first.error}`, "bad");
+      }
+      await loadOverview();
+    } catch (err) {
+      if (err.message !== "unauthorized") toast(err.message, "bad");
+    } finally {
+      btns.forEach((b) => { b.disabled = false; });
     }
   }
 
@@ -1053,7 +1119,7 @@
         { path: "login.enabled", label: "允许浏览器授权", type: "bool" },
         { path: "login.app_name", label: "授权页客户端名" },
         { path: "login.callback_base", label: "回调基址", hint: "本机留空；线上填 https://你的域名" },
-        { path: "import.client_dirs", label: "额外扫描目录", type: "lines", wide: true, hint: "每行一个路径（文件或目录），用于「客户端目录」扫描" },
+        { path: "import.client_dirs", label: "额外扫描目录", type: "lines", wide: true, hint: "仅 /panel/api/accounts/scan 接口用；面板已改成上传文件，不再扫服务器目录" },
       ],
     },
     {
@@ -1521,6 +1587,37 @@
   // ---------------------------------------------------------------------
   // 事件：账号操作
 
+  // 勾选走 change（checkbox 不触发 click 委托里的 data-act 分支）。
+  $("#accounts-table").addEventListener("change", (e) => {
+    const box = e.target.closest(".acc-chk");
+    if (!box) return;
+    if (box.checked) state.accSel.add(box.dataset.uid);
+    else state.accSel.delete(box.dataset.uid);
+    renderBatchBar();
+  });
+
+  $("#accCheckAll").addEventListener("change", (e) => {
+    const on = e.currentTarget.checked;
+    for (const uid of state.accPageUIDs || []) {
+      if (on) state.accSel.add(uid);
+      else state.accSel.delete(uid);
+    }
+    // 逐行改 checked 而不是整表重绘：重绘会丢滚动位置和 hover。
+    $$("#accounts-table .acc-chk").forEach((box) => { box.checked = on; });
+    renderBatchBar();
+  });
+
+  $("#accSelClear").addEventListener("click", () => {
+    state.accSel.clear();
+    $$("#accounts-table .acc-chk").forEach((box) => { box.checked = false; });
+    renderBatchBar();
+  });
+
+  $("#accBatchBar").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-batch]");
+    if (btn) runBatch(btn.dataset.batch);
+  });
+
   $("#accounts-table").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-act]");
     if (!btn) return;
@@ -1693,9 +1790,7 @@
   function switchImportMode(mode) {
     $$("#import-tabs .mtab").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
     $$("#modal-import .mode").forEach((m) => m.classList.toggle("active", m.id === "mode-" + mode));
-    if (mode === "qr") startQr();
     if (mode === "device") renderCallbackBase();
-    if (mode === "client") scanClient();
     if (mode === "sms") prepareSms();
   }
 
@@ -1715,7 +1810,7 @@
       }
       tbody.innerHTML = rows.map((row) => {
         if (!row.audit) {
-          return `<tr><td>${esc(row.nickname || row.uid)}</td><td colspan="9" class="hint bad">${esc(row.error || "读取失败")}</td></tr>`;
+          return `<tr><td>${esc(row.nickname || row.uid)}</td><td colspan="10" class="hint bad">${esc(row.error || "读取失败")}</td></tr>`;
         }
         const a = row.audit;
         const src = (key) => (a.sources || []).find((s) => s.key === key) || {};
@@ -1770,102 +1865,6 @@
 
   $("#btn-points-refresh").addEventListener("click", loadPoints);
 
-  // ---------------------------------------------------------------- 客户端目录
-  //
-  // 桌面端把票明文写在 Application Support 里，直接读出来比手工挖 token 靠谱。
-  // 扫描是只读的；导入前会拿票打一次 user_info（幂等 GET），既验活也把
-  // IAM 主体（pu-…）换成 office 域数字 uid——不换的话同一个号会出现两行。
-  async function scanClient() {
-    const status = $("#client-status");
-    const list = $("#client-list");
-    status.textContent = "扫描中…";
-    list.innerHTML = "";
-    $("#btn-client-import").disabled = true;
-    try {
-      const r = await api("/panel/api/accounts/scan");
-      state.scan = (r.candidates || []).filter((c) => !c.error && c.uid);
-      renderScanList(r);
-      $("#btn-client-import").disabled = state.scan.length === 0;
-      status.textContent = state.scan.length
-        ? `找到 ${state.scan.length} 个可用凭据`
-        : `没找到可用凭据（已查 ${(r.locations || []).length} 个位置）`;
-    } catch (e) {
-      if (e.message !== "unauthorized") toast(e.message, "bad");
-      status.textContent = "扫描失败：" + e.message;
-    }
-  }
-
-  function renderScanList(r) {
-    const list = $("#client-list");
-    const usable = (r.candidates || []).filter((c) => !c.error && c.uid);
-    const broken = (r.candidates || []).filter((c) => c.error || !c.uid);
-    $("#client-empty").hidden = usable.length + broken.length > 0;
-    const parts = [];
-    for (const c of usable) {
-      const exp = c.expires_at ? new Date(c.expires_at).toLocaleDateString("zh-CN") : "未知";
-      const tags = [];
-      if (c.already_imported) tags.push("已在池（会更新票）");
-      if (c.note) tags.push(c.note);
-      parts.push(`
-        <label class="scan-item picked">
-          <input type="checkbox" class="scan-pick" value="${esc(c.path)}" checked>
-          <div class="body">
-            <div class="who">${esc(c.nickname || c.uid)} <span class="hint">#${esc(c.uid)}</span></div>
-            <div class="path" title="${esc(c.path)}">${esc(c.path)}</div>
-            <div class="meta">${c.phone ? "手机 " + esc(c.phone) + " · " : ""}到期 ${esc(exp)}${tags.length ? " · " + esc(tags.join(" · ")) : ""}</div>
-          </div>
-        </label>`);
-    }
-    for (const c of broken) {
-      parts.push(`
-        <div class="scan-item">
-          <div class="body">
-            <div class="who bad">读不出来</div>
-            <div class="path" title="${esc(c.path)}">${esc(c.path)}</div>
-            <div class="meta bad">${esc(c.error || c.verify_error || "未知错误")}</div>
-          </div>
-        </div>`);
-    }
-    if (!usable.length && !broken.length) {
-      const paths = (r.locations || []).map((l) => (l.exists ? "✓ " : "· ") + l.path).join("\n");
-      parts.push(`<div class="scan-item"><div class="body">
-        <div class="meta">已检查以下位置（✓ = 文件存在）：</div>
-        <div class="path" style="white-space:pre-wrap;white-space:pre-line">${esc(paths)}</div>
-      </div></div>`);
-    }
-    list.innerHTML = parts.join("");
-    list.querySelectorAll(".scan-pick").forEach((el) => {
-      el.addEventListener("change", () => {
-        el.closest(".scan-item").classList.toggle("picked", el.checked);
-      });
-    });
-  }
-
-  $("#btn-client-scan").addEventListener("click", scanClient);
-
-  $("#btn-client-import").addEventListener("click", async (e) => {
-    const picked = Array.from(document.querySelectorAll(".scan-pick:checked")).map((el) => el.value);
-    if (!picked.length) { toast("先勾选要导入的凭据", "warn"); return; }
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    btn.textContent = "导入中…";
-    try {
-      const r = await api("/panel/api/accounts/scan/import", { method: "POST", body: { paths: picked } });
-      const ok = (r.results || []).filter((x) => x.ok);
-      const failed = (r.results || []).filter((x) => !x.ok);
-      if (ok.length) toast(`已导入 ${ok.length} 个账号`, "ok");
-      if (failed.length) toast(`失败 ${failed.length} 个：${failed[0].error}`, "bad");
-      await loadOverview();
-      if (ok.length) closeModal("modal-import");
-      else scanClient();
-    } catch (err) {
-      if (err.message !== "unauthorized") toast(err.message, "bad");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "导入选中";
-    }
-  });
-
   // ---------------------------------------------------------------- 手机号验证码
   //
   // 上游 /send_sms 强制要求阿里云验证码票据（实测假票 → 100006）。所以前端要
@@ -1914,9 +1913,9 @@
   function smsCaptchaFailed(msg) {
     smsCaptchaState = "failed";
     const status = $("#sms-status");
-    status.textContent = "人机验证不可用：" + msg + "。可以展开下面的「手动填票据」，或改用「浏览器授权」。";
+    status.textContent = "人机验证不可用：" + msg + "。用下面的「手动填票据」，或改用「浏览器授权」。";
     const manual = $("#sms-manual");
-    if (manual) manual.open = true;
+    if (manual) manual.scrollIntoView({ block: "nearest" });
   }
 
   function loadScript(src, timeoutMs) {
@@ -2024,72 +2023,65 @@
     if (btn) switchImportMode(btn.dataset.mode);
   });
 
+  // 批量导入：逐条独立，结果列表比 toast 更能说清「哪一行失败了」。
   $("#btn-import-submit").addEventListener("click", async (e) => {
     const content = $("#import-content").value.trim();
     if (!content) { toast("请先粘贴内容", "warn"); return; }
     const btn = e.currentTarget;
+    const status = $("#import-status");
     btn.disabled = true;
     btn.textContent = "导入中…";
+    status.textContent = "";
     try {
-      const r = await api("/panel/api/accounts/import", { method: "POST", body: { content } });
-      toast(`已导入 ${r.nickname || r.uid}`, "ok");
-      $("#import-content").value = "";
-      closeModal("modal-import");
+      const r = await api("/panel/api/accounts/import-batch", { method: "POST", body: { text: content } });
+      renderImportResult(r);
+      const failed = (r.results || []).filter((x) => !x.ok).length;
+      if (r.succeeded) {
+        toast(`成功 ${r.succeeded} / ${r.total}` + (failed ? `，失败 ${failed}` : ""), failed ? "warn" : "ok");
+      } else {
+        toast(`全部失败（${r.total} 条），看下面的逐条原因`, "bad");
+      }
+      if (!failed) $("#import-content").value = "";
       await loadOverview();
     } catch (err) {
       if (err.message !== "unauthorized") toast(err.message, "bad");
+      status.textContent = err.message;
     } finally {
       btn.disabled = false;
       btn.textContent = "导入";
     }
   });
 
-  // 扫码
-  async function startQr() {
-    stopQrTimer();
-    const status = $("#qr-status");
-    status.textContent = "正在生成二维码…";
-    status.className = "qr-status";
+  function renderImportResult(r) {
+    const box = $("#import-result");
+    const rows = (r.results || []).map((x) => {
+      const head = x.ok
+        ? `<span class="ok">✓</span> ${esc(x.nickname || x.uid)} <span class="hint">#${esc(x.uid)}${x.updated ? " · 更新了已有账号" : ""}</span>`
+        : `<span class="bad">✗</span> 第 ${x.line} 条 <span class="hint">${esc(x.input)}</span>`;
+      const body = x.ok ? "" : `<div class="err">${esc(x.error)}</div>`;
+      return `<div class="ir-row${x.ok ? "" : " failed"}">${head}${body}</div>`;
+    });
+    box.innerHTML = `<div class="ir-head">共 ${r.total} 条，成功 ${r.succeeded}，失败 ${r.total - r.succeeded}</div>` + rows.join("");
+    box.hidden = false;
+  }
+
+  // 读本机文件填进文本框：面板部署在服务器上时，「扫描服务器目录」永远扫不到
+  // 用户 Windows 上的客户端凭据，让浏览器自己读文件才是那条路的正解。
+  $("#import-file").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { toast("文件太大（>2MB），请只放凭证", "warn"); return; }
     try {
-      const r = await api("/panel/api/login/qr/start", { method: "POST" });
-      state.qr.id = r.id;
-      const img = $("#qr-image");
-      img.src = `/panel/api/login/qr/png?id=${encodeURIComponent(r.id)}&key=${encodeURIComponent(state.key)}`;
-      img.hidden = false;
-      status.textContent = "等待扫码（微信扫一扫）";
-      state.qr.timer = setInterval(() => pollQr(r.id), 2000);
-    } catch (e) {
-      status.textContent = e.message;
-      status.className = "qr-status bad";
+      const text = await file.text();
+      $("#import-content").value = text.trim();
+      $("#import-status").textContent = `已读取 ${file.name}（${(file.size / 1024).toFixed(1)} KB）`;
+      $("#import-result").hidden = true;
+    } catch (err) {
+      toast("读文件失败：" + err.message, "bad");
+    } finally {
+      e.target.value = ""; // 同一个文件连选两次也要触发 change
     }
-  }
-
-  async function pollQr(id) {
-    try {
-      const r = await api(`/panel/api/login/qr/poll?id=${encodeURIComponent(id)}`);
-      const status = $("#qr-status");
-      status.textContent = r.status || "";
-      if (r.done) {
-        stopQrTimer();
-        status.textContent = `已入池：${r.nickname || r.uid}`;
-        status.className = "qr-status ok";
-        toast("扫码登录成功", "ok");
-        await loadOverview();
-        setTimeout(() => closeModal("modal-import"), 1200);
-      }
-    } catch (e) {
-      stopQrTimer();
-      const status = $("#qr-status");
-      status.textContent = e.message;
-      status.className = "qr-status bad";
-    }
-  }
-
-  function stopQrTimer() {
-    if (state.qr.timer) { clearInterval(state.qr.timer); state.qr.timer = null; }
-  }
-
-  $("#btn-qr-start").addEventListener("click", startQr);
+  });
 
   // 浏览器授权
   $("#btn-device-start").addEventListener("click", async () => {
@@ -2100,8 +2092,10 @@
       state.device.id = r.id;
       state.device.url = r.url;
       // 浏览器可能拦截弹窗；拦了也不影响——用户可以用「复制授权链接」。
-      const win = window.open(r.url, "_blank", "noopener");
-      status.textContent = win ? "已打开授权页，等待完成…" : "弹窗被拦截，请点「复制授权链接」手动打开";
+      // noopener 下 window.open 恒返回 null，不能拿返回值判断是否被拦截
+      // （旧写法会让每个成功的弹窗都显示「被拦截」）。
+      window.open(r.url, "_blank", "noopener");
+      status.textContent = "已打开授权页，等待完成…没看到新窗口就点「复制授权链接」";
       state.device.timer = setInterval(() => pollDevice(r.id), 2000);
     } catch (e) {
       status.textContent = e.message;
@@ -2142,7 +2136,7 @@
     if (state.device.timer) { clearInterval(state.device.timer); state.device.timer = null; }
   }
 
-  function stopLoginTimers() { stopQrTimer(); stopDeviceTimer(); }
+  function stopLoginTimers() { stopDeviceTimer(); }
 
   // ---------------------------------------------------------------------
   // 事件：顶栏与登录

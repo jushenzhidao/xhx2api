@@ -21,7 +21,11 @@ import (
 )
 
 // loginTTL 一次性登录会话的寿命。
-const loginTTL = 6 * time.Minute
+//
+// 6 分钟对「点开授权页 → 登录（可能还要过一次人机验证）→ 确认授权」偏紧，
+// 尤其是用手机扫码登录时。过期后回调只能看到「会话不存在」，用户得从头再来；
+// 放宽到 15 分钟，代价只是多留几个空会话（gcLocked 会清）。
+const loginTTL = 15 * time.Minute
 
 // loginSession 是一次进行中的登录。
 type loginSession struct {

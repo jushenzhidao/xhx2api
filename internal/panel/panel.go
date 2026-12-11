@@ -89,6 +89,14 @@ type Panel struct {
 	// sms_code_verify_error（实测踩过）。
 	smsMu      sync.Mutex
 	smsPending map[string]smsPending
+
+	// importMu 串行化「落盘 + 入池」这一步。
+	//
+	// 换票（PrepareAccount）可以并发，但写 auths/<uid>.json 不行：批量导入里
+	// 同一个 uid 出现两次（CSV 一条、裸 token 一条）时，两个 goroutine 会同时
+	// 写同一个文件；单条导入与批量导入并发也一样。凭证文件写坏 = 这个号要重新
+	// 登录，代价远高于串行几毫秒。
+	importMu sync.Mutex
 }
 
 // smsPending 是一次未完成的短信登录。
@@ -129,6 +137,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
 
 	p.mux.HandleFunc("POST /panel/api/accounts/import", p.withAuth(p.importAccount))
+	// 批量：导入与操作分开两个端点，语义不同（一个逐条换票，一个逐条改状态）。
+	p.mux.HandleFunc("POST /panel/api/accounts/import-batch", p.withAuth(p.importAccountsBatch))
+	p.mux.HandleFunc("POST /panel/api/accounts/batch", p.withAuth(p.accountsBatch))
 	p.mux.HandleFunc("GET /panel/api/accounts/scan", p.withAuth(p.scanClient))
 	p.mux.HandleFunc("POST /panel/api/accounts/scan/import", p.withAuth(p.importScanned))
 	p.mux.HandleFunc("GET /panel/api/login/sms/config", p.withAuth(p.smsConfig))
@@ -710,15 +721,10 @@ func (p *Panel) admit(w http.ResponseWriter, account *auth.Auth) {
 		writeErr(w, http.StatusBadRequest, "无法确定账号 uid")
 		return
 	}
-	// 已存在：沿用原文件路径，覆盖凭证（重新登录场景），但不丢可续期能力。
-	mergeExisting(account, p.cfg.Pool.AuthByUID(account.UID))
-	if err := account.Save(p.cfg.AuthDir); err != nil {
-		writeErr(w, http.StatusInternalServerError, "落盘失败: "+err.Error())
+	if err := p.admitQuiet(account); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	p.cfg.Pool.Add(account)
-	p.claimWelcome(account)
-	log.Printf("[panel] 导入账号 %s（%s）", account.Nickname, account.UID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "uid": account.UID, "nickname": account.Nickname,
 		"file": account.FilePath,
@@ -748,22 +754,14 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 // accountRemove 移除账号：池 + 文件一起删（文件先备份到 auths/removed/）。
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	a := p.cfg.Pool.AuthByUID(uid)
-	if a == nil {
-		writeErr(w, http.StatusNotFound, "账号不存在")
-		return
-	}
-	// 备份一份到 removed/，误删还能捡回来。
-	if a.FilePath != "" {
-		if backup, err := backupAuthFile(a.FilePath, p.cfg.AuthDir); err == nil {
-			log.Printf("[panel] 账号 %s 已移除，凭证备份在 %s", uid, backup)
+	if err := p.removeAccount(uid); err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeErr(w, http.StatusNotFound, err.Error())
+		} else {
+			writeErr(w, http.StatusInternalServerError, err.Error())
 		}
-	}
-	if err := a.Remove(); err != nil {
-		writeErr(w, http.StatusInternalServerError, "删除文件失败: "+err.Error())
 		return
 	}
-	p.cfg.Pool.Remove(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1133,7 +1131,10 @@ func (p *Panel) authCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := p.logins.AcceptCallback(state, code); err != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(callbackPage("授权失败", err.Error())))
+		// 会话过期/state 不匹配时，链接本身仍然有效（code 是一次性的，还没被换）。
+		// 明确告诉用户还有第二条路，否则他只会看到一句报错然后从头再来一遍。
+		_, _ = w.Write([]byte(callbackPage("授权失败",
+			err.Error()+"。如果这条链接是刚拿到的，可以整条复制到面板「添加账号 → 批量导入」里，效果一样。")))
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1154,16 +1155,22 @@ p{color:#6b7280;margin:0;font-size:14px;line-height:1.6}</style></head>
 }
 
 // admitQuiet 与 admit 同逻辑，但不写 HTTP 响应（供登录流程复用）。
+//
+// 整段在 importMu 下执行：批量导入里同一个 uid 出现两次、或单条导入与批量
+// 导入并发时，写 auths/<uid>.json 会互相覆盖——凭证文件写坏等于这个号要
+// 重新登录一次。网络换票不在这把锁里，吞吐不受影响。
 func (p *Panel) admitQuiet(account *auth.Auth) error {
 	if account == nil || account.UID == "" {
 		return errors.New("无法确定账号 uid")
 	}
+	p.importMu.Lock()
+	defer p.importMu.Unlock()
 	mergeExisting(account, p.cfg.Pool.AuthByUID(account.UID))
 	if err := account.Save(p.cfg.AuthDir); err != nil {
 		return err
 	}
 	p.cfg.Pool.Add(account)
-	log.Printf("[panel] 登录入池 %s（%s）", account.Nickname, account.UID)
+	log.Printf("[panel] 入池 %s（%s）", account.Nickname, account.UID)
 	p.claimWelcome(account)
 	return nil
 }

@@ -129,10 +129,25 @@
             </label>
           </div>
 
+          <!-- 批量操作条：有勾选才出现，避免常驻一排「什么都点不了」的按钮。 -->
+          <div class="batchbar" id="accBatchBar" hidden>
+            <span class="txt">已选 <b id="accSelCount">0</b> 个</span>
+            <button class="btn mini" data-batch="enable">启用</button>
+            <button class="btn mini" data-batch="disable">禁用</button>
+            <button class="btn mini" data-batch="pause">暂停</button>
+            <button class="btn mini" data-batch="resume">恢复</button>
+            <button class="btn mini" data-batch="checkin">签到</button>
+            <button class="btn mini" data-batch="balance">刷新余额</button>
+            <button class="btn mini danger" data-batch="remove">删除</button>
+            <span class="grow"></span>
+            <button class="btn ghost mini" id="accSelClear" type="button">取消选择</button>
+          </div>
+
           <div class="table-wrap acc-cards">
             <table class="grid" id="accounts-table">
               <thead>
                 <tr>
+                  <th class="chk-col"><input type="checkbox" id="accCheckAll" title="选中当前页" aria-label="选中当前页"></th>
                   <th>账号</th><th>积分</th><th>签到</th><th>状态</th>
                   <th>在途</th><th>请求</th><th>成功率</th><th>延迟</th><th>操作</th>
                 </tr>
@@ -292,34 +307,24 @@
         <button class="btn ghost" data-close="modal-import">关闭</button>
       </div>
       <div class="modal-tabs" id="import-tabs">
-        <button class="mtab active" data-mode="paste">粘贴凭证</button>
-        <button class="mtab" data-mode="qr">微信扫码</button>
+        <button class="mtab active" data-mode="paste">批量导入</button>
         <button class="mtab" data-mode="device">浏览器授权</button>
-        <button class="mtab" data-mode="client">客户端目录</button>
         <button class="mtab" data-mode="sms">手机号</button>
       </div>
 
       <div class="mode active" id="mode-paste">
-        <p class="hint">支持三种内容：账号 JSON（含 access_token / refresh_token）、只粘贴 access_token、或 <code>office-raccoon://auth/callback?...</code> 授权回调链接。</p>
-        <textarea id="import-content" placeholder='{"access_token":"eyJ…","refresh_token":"eyJ…"}'></textarea>
+        <p class="hint">一行一条，可混贴：裸 <code>access_token</code>、账号 JSON、<code>uid,access_token[,refresh_token]</code> CSV、
+          <code>office-raccoon://auth/callback?…</code> 授权链接。整段贴一个 JSON 数组也行；<code>#</code> 开头的行和 CSV 表头会自动跳过。</p>
+        <textarea id="import-content" placeholder='8357470,eyJhbGciOi…,eyJhbGciOi…
+{"access_token":"eyJhbGciOi…","refresh_token":"eyJhbGciOi…"}
+office-raccoon://auth/callback?code=…'></textarea>
         <div class="row-actions end">
+          <label class="btn ghost" for="import-file" title="读本机文件（.json / .txt / .csv）填进上面的框">选择文件</label>
+          <input type="file" id="import-file" accept=".json,.txt,.csv,.log,application/json,text/plain" hidden>
+          <span class="hint" id="import-status"></span>
           <button class="btn primary" id="btn-import-submit">导入</button>
         </div>
-      </div>
-
-      <div class="mode" id="mode-qr">
-        <p class="note warn">
-          <b>当前不可用</b>：上游已改版——<code>/login/mp</code> 落地页返回 404（2026-10-26 实测），
-          而轮询端点仍对任意 code 回 <code>pending</code>，说明二维码内容改由上游生成。
-          请改用「浏览器授权」或「粘贴凭证」。
-        </p>
-        <div class="qr-wrap">
-          <img id="qr-image" alt="登录二维码" width="220" height="220" hidden>
-          <div class="qr-status" id="qr-status">点击「刷新二维码」开始</div>
-        </div>
-        <div class="row-actions end">
-          <button class="btn" id="btn-qr-start">刷新二维码</button>
-        </div>
+        <div class="import-result" id="import-result" hidden></div>
       </div>
 
       <div class="mode" id="mode-device">
@@ -327,7 +332,7 @@
           <code id="callback-base">—</code>，网关自动换票入池。</p>
         <p class="note">
           回跳后如果页面打不开（例如面板在服务器上、或用手机完成授权），
-          <b>把地址栏那一整条链接复制到「粘贴凭证」里</b>，效果完全一样——那条链接里的 code 就是凭证。
+          <b>把地址栏那一整条链接复制到「批量导入」里</b>，效果完全一样——那条链接里的 code 就是凭证。
         </p>
         <p class="hint" id="device-warn" hidden></p>
         <div class="row-actions">
@@ -337,24 +342,10 @@
         </div>
       </div>
 
-      <div class="mode" id="mode-client">
-        <p class="hint">直接读本机「商汤小浣熊」桌面客户端留下的凭据，省得手工挖 token。
-          <b>只读</b>：不改任何文件、不删任何东西。</p>
-        <p class="note" id="client-empty" hidden>
-          本机没找到客户端凭据。装过客户端并登录过才会写这个文件；面板部署在服务器上时这里是空的属于正常，
-          用「浏览器授权」或「手机号」即可。
-        </p>
-        <div id="client-list" class="scan-list"></div>
-        <div class="row-actions">
-          <button class="btn" id="btn-client-scan">扫描本机</button>
-          <button class="btn primary" id="btn-client-import" disabled>导入选中</button>
-          <span class="hint" id="client-status"></span>
-        </div>
-      </div>
-
       <div class="mode" id="mode-sms">
         <p class="hint">手机号 + 短信验证码登录（未注册手机号会按上游规则自动注册）。
-          发码前要过一次人机验证，点「发送验证码」会弹出验证框。</p>
+          发码前要过一次阿里云人机验证：<b>面板域名不在上游白名单时控件加载不出来</b>，
+          这种情况直接用下面的「手动填票据」。</p>
         <div class="field-row">
           <input type="text" id="sms-phone" placeholder="手机号（默认 +86）" inputmode="numeric" autocomplete="tel">
           <button class="btn" id="btn-sms-send">发送验证码</button>
@@ -364,7 +355,7 @@
           <button class="btn primary" id="btn-sms-login">登录</button>
         </div>
         <div class="field-row">
-          <input type="text" id="sms-inviter" placeholder="邀请人 uid（选填，纯数字）" inputmode="numeric">
+          <input type="text" id="sms-inviter" placeholder="邀请人 uid（选填，纯数字）" inputmode="numeric" title="实测该字段上游不落库、也不返积分，保留只为上游恢复功能时可用">
         </div>
         <div class="field-row">
           <label class="hint" for="sms-channel" style="white-space:nowrap">登录通道</label>
@@ -377,20 +368,22 @@
           桌面端通道额外带回 <code>refresh_token</code>，票到期前可自动续期。</p>
         <p class="hint"><b>可信设备与通道无关</b>：导入后在账号池点「补绑设备」即可，
           上游只给 <code>trusted_device.bound=true</code> 的号发每日 300 分。</p>
-        <p class="hint"><b>实测这个字段是死的</b>：填了上游既不落库（新号 <code>registration_attribution</code>
-          仍是空对象），也不给双方任何积分。留着只为上游恢复该功能时能直接用。</p>
         <p class="hint" id="sms-status"></p>
         <div id="captcha-element"></div>
-        <details class="hint" id="sms-manual">
-          <summary>人机验证加载不出来？手动填票据</summary>
-          <p>面板域名不在上游验证码白名单时，控件会初始化失败（服务器部署常见）。
-             此时在浏览器打开 <code>xiaohuanxiong.com/login</code> → 手机号登录 → 点「发送验证码」，
-             F12 在 Network 里找 <code>send_sms</code> 请求，复制请求体里的 <code>captcha_param</code> 粘到下面。</p>
+
+        <div class="note" id="sms-manual">
+          <b>人机验证加载不出来 / 提示 captcha_verify_error？</b>
+          <div class="row-actions" style="margin:8px 0">
+            <a class="btn" href="https://xiaohuanxiong.com/login" target="_blank" rel="noopener">打开上游登录页</a>
+            <span class="hint">登录 → 手机号登录 → 点「发送验证码」</span>
+          </div>
+          <p class="hint">在 F12 → Network 里找 <code>send_sms</code> 请求，复制请求体里的
+            <code>captcha_param</code>，粘到下面用这个票据发码（票据一次性，几分钟内有效）。</p>
           <div class="field-row">
             <input type="text" id="sms-captcha-manual" placeholder="captcha_param">
             <button class="btn" id="btn-sms-send-manual">用这个票据发码</button>
           </div>
-        </details>
+        </div>
       </div>
     </div>
   </div>
