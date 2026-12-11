@@ -337,6 +337,13 @@
     if (a.disabled) return { text: "已禁用", cls: "bad" };
     if (a.paused) return { text: "已暂停", cls: "warn" };
     if (a.breaker_until > now) return { text: "熔断中", cls: "bad", tip: a.cooldown_note };
+    // 封号要按小时算，和十几秒的限流冷却不是一回事：用 bad 让它在一屏里
+    // 能被一眼看到，否则「冷却 · 封号」混在一堆 warn 里跟限流没区别。
+    if (a.cooldown_until > now && a.cooldown_kind === "account_locked") {
+      // 不套「冷却 · X」的前缀：封禁是账号级故障，和秒级限流不是同类，
+      // 文案上要一眼分开（「上游封禁」vs「冷却 · 限流」）。
+      return { text: "上游封禁", cls: "bad", tip: a.cooldown_note };
+    }
     if (a.cooldown_until > now) return { text: "冷却 · " + coolKind(a.cooldown_kind), cls: "warn", tip: a.cooldown_note };
     if (a.in_flight > 0) return { text: "使用中", cls: "blue" };
     return { text: "空闲", cls: "ok" };
@@ -967,6 +974,19 @@
         { path: "cooldown.plan_credit", label: "额度不足冷却", hint: "如 12h；0 = 到次日 04:00" },
         { path: "cooldown.soft_rate", label: "限流冷却基数", hint: "如 60s，连续触发指数退避" },
         { path: "cooldown.soft_rate_max", label: "限流冷却封顶", hint: "如 2h" },
+        { path: "cooldown.account_lock", label: "封号冷却基数", hint: "上游风控封禁（200109）冷却，如 4h；上游说「几小时后自动解除」，别调到分钟级" },
+        { path: "cooldown.account_lock_max", label: "封号冷却封顶", hint: "重复封禁每次翻倍，如 12h" },
+      ],
+    },
+    {
+      title: "封号告警",
+      fields: [
+        { path: "alert.webhook_url", label: "Webhook 地址", hint: "账号被上游风控封禁时推送；留空 = 不告警" },
+        { path: "alert.format", label: "消息格式", type: "select", options: [
+          ["wecom", "企业微信群机器人"], ["feishu", "飞书自定义机器人"], ["json", "原始 JSON"],
+        ] },
+        { path: "alert.timeout_seconds", label: "投递超时（秒）", type: "number" },
+        { path: "alert.repeat_minutes", label: "重复抑制（分钟）", type: "number", hint: "同一账号在该窗口内只推一次" },
       ],
     },
     {

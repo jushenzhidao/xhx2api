@@ -40,8 +40,16 @@
   },
   "cooldown": {
     "plan_credit": "12h",
-    "soft_rate": "15s",
-    "soft_rate_max": "5m"
+    "soft_rate": "3s",
+    "soft_rate_max": "15s",
+    "account_lock": "4h",
+    "account_lock_max": "12h"
+  },
+  "alert": {
+    "webhook_url": "",
+    "format": "wecom",
+    "timeout_seconds": 10,
+    "repeat_minutes": 30
   },
   "pool": {
     "strategy": "round_robin",

@@ -538,25 +538,28 @@ func TestRotateOn429(t *testing.T) {
 	if msg["content"] != "换号成功" {
 		t.Fatalf("content = %v", msg["content"])
 	}
-	// 首次 429 不罚号：同一个号原地等 2s 重试就能成功。罚号会把一次瞬时
-	// 过载放大成整池长时间冷却——2026-10-30 线上 8% 的 429 正是这样演变成
-	// 75% 的 503（全池被锁 32 分钟到 1.1 小时）。所以这里应当零冷却。
-	var cooling int
+	// 首次 429 只给秒级回避，不能锁到分钟级：上游入口限流器 1 秒即放行
+	// （2026-12-10 直连实测），锁久了会把一次抖动放大成整池 503——
+	// 2026-10-30 线上 8% 的 429 正是这样演变成 75% 的 503（全池被锁 32 分钟）。
+	//
+	// 也不能零冷却：持续撞墙会让 429 计数累积，实测 10~22 个就升级成
+	// 200109 封号数小时（那是 account_locked 的处置范围）。
 	for _, e := range env.pool.List() {
-		if e.CooldownKind == "soft_rate" {
-			cooling++
+		if e.CooldownKind != "soft_rate" {
+			continue
 		}
-	}
-	if cooling != 0 {
-		t.Fatalf("首次 429 不该罚号，got %d 个冷却 (%+v)", cooling, env.pool.List())
+		if left := time.Until(time.Unix(e.CooldownUntil, 0)); left > 20*time.Second {
+			t.Fatalf("首次 429 的回避应当秒级（≤20s），got %s", left)
+		}
 	}
 }
 
-// TestRepeated429CoolsDown 守「连续 429 才罚号」的另一半。
+// TestRepeated429CoolsDown 守「连续 429 要短暂回避」的另一半。
 //
-// 首次 429 是瞬时速率闸，原地重试即可；连着两次都 429 说明这个号确实被限，
-// 得短冷却回避，否则每次请求都白撞它。封顶必须是分钟级：实测被判
-// 「第 7 级退避、冷却 1.1h」的号直接打上游仍然 200，锁太久等于自己废号。
+// 不回避的代价：单号场景下每个新请求都去撞上游，429 计数累积到 10~22 个
+// 就升级成 200109 封号数小时（2026-12-10 实测）。回避的代价必须小：
+// 秒级起、十几秒封顶，绝不到分钟级——实测被拒后 1 秒同号即恢复 200，
+// 锁太久等于自己废号。
 func TestRepeated429CoolsDown(t *testing.T) {
 	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -581,6 +584,41 @@ func TestRepeated429CoolsDown(t *testing.T) {
 	}
 	if cooling == 0 {
 		t.Fatalf("连续 429 应当罚号，got 0 (%+v)", env.pool.List())
+	}
+}
+
+// TestSingleFailureCountedOnce 守「一次失败只记一笔」。
+//
+// 现在 Lease.Release 由 sync.Once 兜底，同一个租约重复 Release 是空操作，
+// 所以这条测试抓不到「相邻两行 Release」那种笔误（2026-12-11 改 429 分支时
+// 真写过两行，行为无害但属于死代码）。它的价值在另一条路径：一旦有人绕过
+// 租约直接调 pool.release，或多加一条独立的记账分支，Total/Fail 就会翻倍，
+// 面板成功率失真、FailCount 翻倍还会让熔断与降权提前触发——那时只有这条
+// 断言能发现。InFlight 归零的断言同理，防止记账路径漏掉在途回收。
+func TestSingleFailureCountedOnce(t *testing.T) {
+	env := setupEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded","status":429}}`))
+	}, "1001") // 单号：一次客户端请求只会在它身上失败一次
+
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model": "raccoon-8c4485", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	_ = resp.Body.Close()
+
+	entries := env.pool.List()
+	if len(entries) != 1 {
+		t.Fatalf("账号数 = %d", len(entries))
+	}
+	e := entries[0]
+	if e.Total != 1 {
+		t.Fatalf("一次失败请求应只记 Total=1，got %d（多调了一次 Release？）", e.Total)
+	}
+	if e.Fail != 1 {
+		t.Fatalf("一次失败请求应只记 Fail=1，got %d", e.Fail)
+	}
+	if e.InFlight != 0 {
+		t.Fatalf("请求结束后在途数应归零，got %d", e.InFlight)
 	}
 }
 

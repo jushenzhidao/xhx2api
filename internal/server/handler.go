@@ -837,24 +837,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			// 首次 429 不罚号：上游的速率闸是秒级恢复的，罚号会把一次瞬时
-			// 过载放大成整池长时间冷却（见 chatRateRetryDelay 注释）。
-			// 连续第二次才按普通错误处理——那时换号 + 短冷却才是对的。
-			if kind == "soft_rate" && attempt == 0 {
-				lease.ReleaseSuccess(latency)
-				lastErr = cerr
-				if tr != nil {
-					tr.rotations++
-				}
-				log.Printf("INFO: [chat] uid=%s model=%s 429 瞬时过载，%s 后原地重试", a.UID, model, chatRateRetryDelay)
-				select {
-				case <-time.After(chatRateRetryDelay):
-				case <-r.Context().Done():
-					writeOpenAIError(w, http.StatusRequestTimeout, "client_closed", "客户端已断开")
-					return
-				}
-				continue
-			}
+			// 429 的两种语义在这里分开（判定见 upstream.Classify）：
+			//   - soft_rate（200103）：入口限流器，与账号无关，pool 给秒级回避；
+			//   - account_locked（200109）：账号级风控封禁，pool 给小时级冷却
+			//     并触发告警。
+			// 两者都换号重试，且都**不做原地等待**——2026-12-10 实测：32 并发
+			// 零重试已产生 22 个 429，约 40s 后账号被判封禁数小时；原来的
+			// 「首次 429 原地等 2s 再打一次」会把 429 计数直接翻倍，正是把
+			// 「限流」升级成「封号」的推手。等待交给调用方，网关只负责如实回错。
 			lease.Release(&kind, msg, latency)
 			lastErr = cerr
 			// 明细只进服务端：日志 + 面板请求明细（tr.errMsg）+ 账号 last_error。
@@ -1114,20 +1104,10 @@ func classifyErr(err error, status int, body string) pool.ErrKind {
 // shouldRotate 判断某类错误是否值得换号。
 //
 // 不换：请求本身被拒（模型名/参数/内容审核）、网关超时（换号也一样超时）、
-// 客户端断开。换：额度/限流/登录态/5xx/排队/空流。
-// chatRateRetryDelay 是对话遇到 429 后原地重试前的等待。
-//
-// 429 是上游的瞬时速率闸，不是账号故障：2026-10-30 双出口实测（同一账号
-// 从 210.121.44.245 与 117.88.13.53 各发 6 个请求）全部 200，说明
-// 「429 之后要等几十分钟」其实是网关自己的指数退避造成的幻觉。
-// 罚号的代价远大于等待：一个客户端几秒内连撞几次，就能把全池按级别锁到
-// 32 分钟~1.1 小时，此后 75% 的请求变成 503「没有可用账号」。
-// 与生图（imageRateRetryDelay）同策：先原地等，别换号别罚号。
-const chatRateRetryDelay = 2 * time.Second
-
+// 客户端断开。换：额度/限流/封号/登录态/5xx/排队/空流。
 func shouldRotate(kind pool.ErrKind) bool {
 	switch kind {
-	case "plan_limit", "soft_rate", "session_dead", "server", "busy", "not_found":
+	case "plan_limit", "soft_rate", "account_locked", "session_dead", "server", "busy", "not_found":
 		return true
 	}
 	return false
@@ -1167,6 +1147,11 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 			return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
 		case upstream.ErrSoftRate:
 			return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
+		case upstream.ErrAccountLocked:
+			// 对外与 soft_rate 一字不差：调用方不需要区分「等十几秒」和
+			// 「等几小时」，它只需要知道这次可以重试。真正的区别落在 pool 的
+			// 冷却时长（4h 起）与封号告警里，上游原文只进日志与面板明细。
+			return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
 		case upstream.ErrSessionDead:
 			// 不能回 401：那是「你的 API key 错了」的语义，客户端会去换 key /
 			// 重新认证，而真正要动的是网关侧的账号池。503 才会让客户端按
@@ -1196,7 +1181,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 	switch kind {
 	case "plan_limit":
 		return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
-	case "soft_rate":
+	case "soft_rate", "account_locked":
+		// 两种 429 对外只有一种文案，见 upstream.ErrAccountLocked 的注释。
 		return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
 	case "session_dead":
 		return http.StatusServiceUnavailable, "account_session_expired", "上游账号登录态已失效，请重新登录"

@@ -77,10 +77,21 @@ type Config struct {
 	DegradeCool   time.Duration // 降权持续时长
 	SoftRateBase  time.Duration // 429 软冷却基数
 	SoftRateMax   time.Duration // 软冷却封顶
+	// LockCool / LockCoolMax 是账号级风控封禁（200109）的冷却与封顶。
+	//
+	// 与 SoftRate 分开是因为上游把话说死了：「限制将在几小时后自动解除，
+	// 期间不支持提前恢复」。按限流退避（十几秒）去撞，等于每 15 秒自证一次
+	// 异常调用；2026-12-10 实测封禁落地后 1.7 小时仍不可用。
+	LockCool      time.Duration
+	LockCoolMax   time.Duration
 	PlanCool      time.Duration // 额度不足冷却（0 = 到次日 04:00）
 	IdleWeightPer time.Duration // 每闲置多久权重 +1
 	IdleWeightMax float64       // 权重上限
 	StateFile     string
+	// OnAccountLocked 在账号被判风控封禁时回调（告警用）。nil = 不告警。
+	//
+	// 回调在锁外异步执行：告警要发 HTTP，不能占着池锁阻塞其它请求。
+	OnAccountLocked func(uid, nickname, note string)
 }
 
 // Entry 是对外（面板）的账号视图。
@@ -174,15 +185,28 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.DegradeCool <= 0 {
 		cfg.DegradeCool = 10 * time.Minute
 	}
-	// 429 的恢复是秒级的（2026-10-30 实测：被判「第 7 级退避、冷却 1.1h」的
-	// 账号直接打上游，两个出口 IP 各 2 个请求全部 200）。基数定 15s 让一次
-	// 瞬时过载只损失一个回合，封顶 5min 兜住「某个号真的被限」的情况——
-	// 原来的 60s 起、2h 封顶会把一次抖动锁成半天的容量黑洞。
+	// 429 的恢复是秒级的：2026-12-10 直连实测，20 并发被拒后 1 秒，同号单请求
+	// 即 200；429 在 0.2~0.6s 内返回，说明是入口限流器直接拒、没进推理。
+	//
+	// 所以基数取 3s、封顶 15s：够让限流窗口滑过，又不会把一次抖动放大成
+	// 分钟级黑洞（单号部署下那等于全站 503）。旧默认 60s 起、2h 封顶是
+	// 按「上游真的在惩罚这个号」假设定的，实测不成立。
+	//
+	// 但也不能不冷却：持续撞墙会让 429 计数累积，实测 10~22 个就升级成
+	// 200109 封禁数小时——那是另一类错误（account_locked）要处理的事。
 	if cfg.SoftRateBase <= 0 {
-		cfg.SoftRateBase = 15 * time.Second
+		cfg.SoftRateBase = 3 * time.Second
 	}
 	if cfg.SoftRateMax <= 0 {
-		cfg.SoftRateMax = 5 * time.Minute
+		cfg.SoftRateMax = 15 * time.Second
+	}
+	// 风控封禁按上游自己的说法定：几小时后自动解除。4h 是下限而不是上限——
+	// 宁可多等，也别在窗口内反复撞墙（撞一次就多一条异常调用记录）。
+	if cfg.LockCool <= 0 {
+		cfg.LockCool = 4 * time.Hour
+	}
+	if cfg.LockCoolMax <= 0 {
+		cfg.LockCoolMax = 12 * time.Hour
 	}
 	if cfg.IdleWeightPer <= 0 {
 		cfg.IdleWeightPer = 30 * time.Minute
@@ -593,6 +617,17 @@ func (l *Lease) ReleaseSuccess(latency time.Duration) { l.Release(nil, "", laten
 type ErrKind = string
 
 func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.Duration, started time.Time) {
+	// 告警必须在锁外发：它要打 HTTP，占着池锁会把所有请求一起卡住。
+	// defer 是 LIFO，先注册的告警在后面的 Unlock 之后执行。
+	var (
+		notifyFn                    func(string, string, string)
+		lockUID, lockNick, lockNote string
+	)
+	defer func() {
+		if notifyFn != nil {
+			go notifyFn(lockUID, lockNick, lockNote)
+		}
+	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.states[uid]
@@ -630,6 +665,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		st.LastSuccess = now.Unix()
 		st.LastError = ""
 		st.SoftRateLevel = 0
+		st.LockCount = 0
 		st.CooldownUntil = 0
 		st.CooldownKind = ""
 		st.CooldownNote = ""
@@ -639,15 +675,27 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		return
 	}
 	st.Fail++
-	st.FailCount++
+	// soft_rate 不计「连续失败」：上游入口限流器拒的是「这一秒的请求」，
+	// 不是「这个号不行」。计入 FailCount 会让高并发下的一次抖动把好号
+	// 喂到 DegradeThresh（默认 5 次），触发降权——那是为「号真的坏了」
+	// 准备的机制，不该被限流消费。
+	//
+	// Fail 仍然 ++：对调用方而言这次请求确实失败了，成功率要如实反映。
+	if *kind != "soft_rate" {
+		st.FailCount++
+	}
 	st.LastError = truncateText(message, 200)
-	p.applyPenaltyLocked(st, *kind, now)
+	if p.applyPenaltyLocked(st, *kind, now) {
+		notifyFn = p.cfg.OnAccountLocked
+		lockUID, lockNick, lockNote = uid, st.Nickname, st.CooldownNote
+	}
 	p.markDirtyLocked()
 }
 
 // applyPenaltyLocked 按错误类别决定惩罚。这里是「不误伤」原则的落点：
-// 只有 plan_limit / soft_rate / session_dead(累计) / server(熔断) 会真正影响选号。
-// cooldownUntil 把时长换算成 unix 秒的截止时刻。
+// 只有 plan_limit / soft_rate / account_locked / session_dead(累计) /
+// server(熔断) 会真正影响选号。
+// 返回值表示这次惩罚是否属于「账号级风控封禁」，调用方据此发告警。
 //
 // 向上取整并保证至少 1 秒：State 里存的是秒级时间戳，500ms 的冷却直接取
 // Unix() 会得到「现在就到期」，等于没冷却（实测踩过：15s 以下都正常，但测试里
@@ -663,7 +711,7 @@ func cooldownUntil(now time.Time, d time.Duration) int64 {
 	return now.Unix() + secs
 }
 
-func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
+func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) bool {
 	switch ErrKind(kind) {
 	case "plan_limit":
 		cool := p.cfg.PlanCool
@@ -671,13 +719,15 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 			st.CooldownUntil = NextPlanReset(now).Unix()
 			st.CooldownKind = "plan_limit"
 			st.CooldownNote = "额度不足（冷却至次日 04:00）"
-			return
+			return false
 		}
 		st.CooldownUntil = cooldownUntil(now, cool)
 		st.CooldownKind = "plan_limit"
 		st.CooldownNote = "额度不足"
 	case "soft_rate":
-		// 指数退避：60s → 120s → 240s …，封顶 soft_rate_max。
+		// 指数退避：3s → 6s → 12s …，封顶 soft_rate_max（默认 15s）。
+		// 基数这么小是实测结论：200103 被拒后 1 秒同号即恢复 200，
+		// 按分钟级退避等于自己废号。
 		st.SoftRateLevel++
 		cool := p.cfg.SoftRateBase << minInt(st.SoftRateLevel-1, 10)
 		if cool > p.cfg.SoftRateMax || cool <= 0 {
@@ -686,6 +736,23 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 		st.CooldownUntil = cooldownUntil(now, cool)
 		st.CooldownKind = "soft_rate"
 		st.CooldownNote = fmt.Sprintf("限流，冷却 %s（第 %d 级退避）", shortDur(cool), st.SoftRateLevel)
+	case "account_locked":
+		// 上游风控封禁：冷却按小时算，且**不走 soft_rate 的指数退避**——
+		// 那是为秒级限流器设计的，套到「几小时不可提前恢复」上等于每 15 秒
+		// 去撞一次已经关上的门，每撞一次都给风控画像加一分。
+		//
+		// 重复封禁说明这个号已被重点标记，退避翻倍；成功一次即清零重来。
+		st.LockCount++
+		cool := p.cfg.LockCool << minInt(st.LockCount-1, 4)
+		if cool > p.cfg.LockCoolMax || cool <= 0 {
+			cool = p.cfg.LockCoolMax
+		}
+		st.CooldownUntil = cooldownUntil(now, cool)
+		st.CooldownKind = "account_locked"
+		// 文案要短：账号表的「状态」列窄，超过十来个字就被截断，而
+		// 真正要读的是「第几次 + 多久」。完整说明放在 last_error 里。
+		st.CooldownNote = fmt.Sprintf("风控封禁（第 %d 次），%s 后重试", st.LockCount, shortDur(cool))
+		return true
 	case "session_dead":
 		st.SessionDead++
 		// 单次 401 可能只是 token 恰好过期（续期还能救）。连续 3 次才认为真失效。
@@ -729,6 +796,7 @@ func (p *Pool) applyPenaltyLocked(st *State, kind ErrKind, now time.Time) {
 			st.DegradeUntil = cooldownUntil(now, p.cfg.DegradeCool)
 		}
 	}
+	return false
 }
 
 // List 返回全部账号视图（按池内顺序）。

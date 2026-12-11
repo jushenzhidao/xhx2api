@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rsfree/xhx2api/internal/alert"
 	"github.com/rsfree/xhx2api/internal/auth"
 	"github.com/rsfree/xhx2api/internal/cosx"
 	"github.com/rsfree/xhx2api/internal/livecfg"
@@ -98,10 +99,15 @@ func main() {
 		DegradeCool:   cfg.degradeCooldown,
 		SoftRateBase:  cfg.softRateDur,
 		SoftRateMax:   cfg.softRateMaxDur,
+		LockCool:      cfg.accountLockDur,
+		LockCoolMax:   cfg.accountLockMax,
 		PlanCool:      cfg.planCreditDur,
 		IdleWeightPer: time.Duration(float64(time.Hour) / cfg.Pool.IdleWeightPerHour),
 		IdleWeightMax: cfg.Pool.IdleWeightMax,
 		StateFile:     cfg.StateFile,
+		// 封号告警：webhook 未配置时 New 返回 nil，这里传进去的是 nil 函数，
+		// pool 判 nil 即跳过，不影响罚号路径。
+		OnAccountLocked: alertCallback(cfg),
 	})
 	// 先同步目录再恢复状态：恢复时按 uid 找账号，账号不在池里的状态会被丢弃。
 	if added, removed := p.SyncToDir(auths); added > 0 || removed > 0 {
@@ -331,9 +337,14 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		pc.DegradeCool = c.degradeCooldown
 		pc.SoftRateBase = c.softRateDur
 		pc.SoftRateMax = c.softRateMaxDur
+		pc.LockCool = c.accountLockDur
+		pc.LockCoolMax = c.accountLockMax
 		pc.PlanCool = c.planCreditDur
 		pc.IdleWeightPer = time.Duration(float64(time.Hour) / c.Pool.IdleWeightPerHour)
 		pc.IdleWeightMax = c.Pool.IdleWeightMax
+		// webhook 地址可在面板改：重建告警器（去重窗口随之重置，配置变更不频繁，
+		// 这点代价换来「改完立即生效」是值得的）。
+		pc.OnAccountLocked = alertCallback(c)
 	})
 	up.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(c))
@@ -369,6 +380,23 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 //
 // 单独一个函数是为了让「启动装配」和「热更新」用同一份映射：两边各写一遍
 // 字段必然漂移，而漂移的表现是「改了配置重启才生效」——正是刚修过的坑。
+// alertCallback 按配置构造封号告警回调。
+//
+// webhook 未配置时返回 nil（而不是空实现）：pool 判 nil 即跳过，罚号路径
+// 不该因为「没配告警」多一次函数调用或一个分支判断。
+func alertCallback(c *Config) func(string, string, string) {
+	n := alert.New(alert.Config{
+		WebhookURL: c.Alert.WebhookURL,
+		Format:     c.Alert.Format,
+		Timeout:    time.Duration(c.Alert.TimeoutSeconds) * time.Second,
+		Repeat:     time.Duration(c.Alert.RepeatMinutes) * time.Minute,
+	})
+	if n == nil {
+		return nil
+	}
+	return n.AccountLocked
+}
+
 func proxyConfigOf(c *Config) upstream.ProxyConfig {
 	p := c.Upstream.Proxy
 	return upstream.ProxyConfig{

@@ -209,6 +209,11 @@ func classifyErrorText(raw string) ErrKind {
 	if quotaSignal(lower) {
 		return ErrPlanLimit
 	}
+	// 账号级封禁必须先于限流判定：200109 的正文里带着 "type":"rate_limit_error"，
+	// 先判限流就会把「几小时不可提前恢复」的封号降级成十几秒退避。
+	if accountLockSignal(lower) {
+		return ErrAccountLocked
+	}
 	if limiterSignal(lower) || strings.Contains(lower, "rate limit") ||
 		strings.Contains(lower, "too many") || strings.Contains(raw, "429") {
 		return ErrSoftRate
@@ -227,7 +232,10 @@ func messageOf(kind ErrKind) string {
 	switch kind {
 	case ErrPlanLimit:
 		return "当前账号额度不足或套餐不支持该模型"
-	case ErrSoftRate:
+	case ErrSoftRate, ErrAccountLocked:
+		// 两类 429 的对外文案刻意只有一种：封号是网关侧的账号池问题，
+		// 不该让调用方去区分「等 15 秒」还是「等 4 小时」——它只需要知道
+		// 这次可以重试。真正的区别在 pool 的冷却时长与告警里。
 		return "请求过于频繁，请稍后重试"
 	case ErrSessionDead:
 		return "登录态已失效，请重新登录"
@@ -691,6 +699,10 @@ func publicStreamError(k ErrKind) (code, typ, msg string) {
 	case ErrPlanLimit:
 		return "insufficient_quota", "rate_limit_error", "上游账号额度不足，请稍后重试"
 	case ErrSoftRate:
+		return "rate_limit_exceeded", "rate_limit_error", "上游限流，请稍后重试"
+	case ErrAccountLocked:
+		// 与 ErrSoftRate 一字不差：对外只有一种 429 文案。上游原文里的
+		// 「账号已临时限制使用」只进日志、面板明细与 last_error。
 		return "rate_limit_exceeded", "rate_limit_error", "上游限流，请稍后重试"
 	case ErrClient:
 		return "invalid_request", "invalid_request_error", "上游拒绝了本次请求（参数不合法）"

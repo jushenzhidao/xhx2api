@@ -37,7 +37,10 @@ type State struct {
 
 	FailCount     int `json:"fail_count,omitempty"`
 	SoftRateLevel int `json:"soft_rate_level,omitempty"`
-	SessionDead   int `json:"session_dead,omitempty"`
+	// LockCount 是连续被上游风控封禁的次数，成功一次清零。用于把重复封禁的
+	// 冷却翻倍——反复被封的号已被重点标记，按 4h 一轮反复试没有意义。
+	LockCount   int `json:"lock_count,omitempty"`
+	SessionDead int `json:"session_dead,omitempty"`
 
 	// InFlight 是当前在途请求数；不落盘（进程重启后所有在途都随旧进程消失）。
 	InFlight int `json:"-"`

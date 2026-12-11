@@ -5,6 +5,11 @@ conf/
 config.json
 *.log
 
+# 本地环境变量：含 api_key 与 webhook 地址，只存在于部署机
+.env
+.env.*
+!.env.example
+
 # 构建产物（server 是历史遗留的本地二进制）
 /xhx2api
 /server

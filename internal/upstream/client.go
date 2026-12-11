@@ -106,6 +106,7 @@ const (
 	ErrNone          ErrKind = iota // 与账号无关（模型名/参数/业务码）
 	ErrPlanLimit                    // 额度不足 → 硬冷却（次日或长时）
 	ErrSoftRate                     // 限流 → 软冷却（指数退避）
+	ErrAccountLocked                // 账号级风控封禁（200109）→ 长冷却 + 告警
 	ErrSessionDead                  // 登录态失效 → 连续达阈值才禁用
 	ErrNotFound                     // 404 → 短冷却
 	ErrServer                       // 5xx → 熔断计数
@@ -122,6 +123,8 @@ func (k ErrKind) String() string {
 		return "plan_limit"
 	case ErrSoftRate:
 		return "soft_rate"
+	case ErrAccountLocked:
+		return "account_locked"
 	case ErrSessionDead:
 		return "session_dead"
 	case ErrNotFound:
@@ -205,6 +208,34 @@ func limiterSignal(lower string) bool {
 		strings.Contains(lower, "200103")
 }
 
+// accountLockSignal 是上游**账号级风控封禁**的判据（200109）。
+//
+// 与 limiterSignal（200103）是两种语义完全不同的 429，2026-12-10 实测对照：
+//   - 200103：入口限流器，429 在 0.2~0.6s 返回，1 秒后同号单请求即 200；
+//   - 200109：账号被临时限制，「几小时后自动解除，期间不支持提前恢复」，
+//     实测触发后 1.7 小时仍不可用，且 user_info 等非推理接口不受影响。
+//
+// 混为一类的代价很高：把封号当限流处理，就会拿十几秒的退避反复撞墙，
+// 每撞一次都在给风控画像加分。而反过来把限流当封号，会让一个健康的号
+// 白关几小时——所以判据只认错误码与完整短语，不用「限制」「封禁」这类泛词。
+func accountLockSignal(lower string) bool {
+	// 错误码是最硬的标志：上游写在正文里，流内错误帧同样带。
+	if strings.Contains(lower, "200109") {
+		return true
+	}
+	for _, s := range []string{
+		"检测到异常调用",
+		"非官方客户端访问",
+		"账号已临时限制使用",
+		"不支持提前恢复",
+	} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // quotaSignal 文案里是否**确实**在说额度/余额不足。
 //
 // 不能只匹配 "insufficient"：上下文超限的报文里也有这个词，会把好号判成欠费。
@@ -270,6 +301,13 @@ func Classify(status int, body string) ErrKind {
 	// 就会把它记成 server，一次参数错误就把好号熔断。
 	if status >= 400 && paramErrorSignal(lower) {
 		return ErrClient
+	}
+	// 账号级风控封禁先于状态码判定：实测上游用 429 返回，但 200109 这个码
+	// 与那几句短语本身已足够唯一。若哪天改挂到 403，落进下面的认证分支会被
+	// 判成登录态失效——三次就彻底禁用，而正确处置是「等几小时」而不是
+	// 「重新登录」。语义差得远，宁可按更具体的证据走。
+	if status >= 400 && accountLockSignal(lower) {
+		return ErrAccountLocked
 	}
 	switch {
 	// 认证类先判：403 也可能只是权限问题，落到下面的额度文案会白白封号。

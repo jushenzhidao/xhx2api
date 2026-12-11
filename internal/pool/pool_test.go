@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,8 +118,107 @@ func TestSoftRateBackoff(t *testing.T) {
 	}
 }
 
-func TestSessionDeadDisablesAfterThree(t *testing.T) {
+// TestAccountLockedCoolsForHours 守住「封号按小时冷却」这条线。
+//
+// 若退回 soft_rate 的秒级退避，网关会每十几秒去撞一次已经关上的门——
+// 2026-12-10 实测：上游封禁落地后 1.7 小时仍不可用，期间每次请求都在给
+// 风控画像加分。
+func TestAccountLockedCoolsForHours(t *testing.T) {
+	type notice struct{ uid, nick, note string }
+	got := make(chan notice, 1)
 	p := newTestPool(t, "a")
+	p.Configure(func(c *Config) {
+		c.LockCool = 4 * time.Hour
+		c.LockCoolMax = 12 * time.Hour
+		c.OnAccountLocked = func(uid, nick, note string) {
+			select {
+			case got <- notice{uid, nick, note}:
+			default:
+			}
+		}
+	})
+	lease, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "account_locked"
+	lease.Release(&kind, "upstream 429 检测到异常调用 [200109]", time.Second)
+
+	st, ok := p.Get("a")
+	if !ok {
+		t.Fatal("账号状态丢失")
+	}
+	if st.CooldownKind != "account_locked" {
+		t.Fatalf("CooldownKind = %q，期望 account_locked", st.CooldownKind)
+	}
+	remain := time.Until(time.Unix(st.CooldownUntil, 0))
+	if remain < 4*time.Hour-time.Minute || remain > 4*time.Hour+time.Minute {
+		t.Fatalf("冷却 %v，期望约 4h（不能退化成秒级退避）", remain)
+	}
+	// 冷却期内不该再被选中。
+	if _, err := p.Pick(nil, 0); err == nil {
+		t.Fatal("封禁冷却期间不该选到该账号")
+	}
+	// 告警必须触发，且带上 uid 与处置说明。
+	select {
+	case n := <-got:
+		if n.uid != "a" {
+			t.Fatalf("告警 uid = %q", n.uid)
+		}
+		if !strings.Contains(n.note, "封禁") {
+			t.Fatalf("告警文案没说清是封禁: %q", n.note)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("封号告警未触发")
+	}
+}
+
+// TestAccountLockedBackoffCapsAndResets 覆盖重复封禁的退避与成功清零。
+func TestAccountLockedBackoffCapsAndResets(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.Configure(func(c *Config) {
+		c.LockCool = time.Hour
+		c.LockCoolMax = 3 * time.Hour
+	})
+	want := []time.Duration{time.Hour, 2 * time.Hour, 3 * time.Hour} // 1h→2h→封顶 3h
+	for i, w := range want {
+		lease, err := p.Pick(nil, 0)
+		if err != nil {
+			t.Fatalf("第 %d 次 Pick: %v", i+1, err)
+		}
+		kind := "account_locked"
+		lease.Release(&kind, "200109", 0)
+		st, _ := p.Get("a")
+		remain := time.Until(time.Unix(st.CooldownUntil, 0))
+		if remain < w-time.Minute || remain > w+time.Minute {
+			t.Fatalf("第 %d 次封禁冷却 %v，期望约 %v", i+1, remain, w)
+		}
+		p.Update("a", func(st *State) { st.CooldownUntil = 0 })
+	}
+	// 成功一次清零：下次封禁重新从基数起算，不能永久停在 12h。
+	lease, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.ReleaseSuccess(0)
+	st, _ := p.Get("a")
+	if st.LockCount != 0 {
+		t.Fatalf("成功后 LockCount = %d，期望 0", st.LockCount)
+	}
+	lease, err = p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "account_locked"
+	lease.Release(&kind, "200109", 0)
+	st, _ = p.Get("a")
+	remain := time.Until(time.Unix(st.CooldownUntil, 0))
+	if remain < time.Hour-time.Minute || remain > time.Hour+time.Minute {
+		t.Fatalf("清零后冷却 %v，期望约 1h", remain)
+	}
+}
+
+func TestSessionDeadDisablesAfterThree(t *testing.T) {	p := newTestPool(t, "a")
 	p.Configure(func(c *Config) { c.SoftRateBase = time.Second })
 	for i := 0; i < 3; i++ {
 		lease, err := p.Pick(nil, 0)

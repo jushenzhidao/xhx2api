@@ -43,12 +43,92 @@ func TestClassify(t *testing.T) {
 		// 参数错误以 500 返回：必须归 client（不罚号），不能归 server（熔断）。
 		{500, `{"error":{"message":"Unexpected keyword argument 'title'."}}`, ErrClient},
 		{500, `{"message":"invalid parameter: max_tokens"}`, ErrClient},
+		// 两种 429 必须分开（2026-12-10 实测原文）：
+		// 200109 是账号级封禁，冷却按小时算并告警；200103 是入口限流，不罚号。
+		{429, `{"error":{"code":200109,"message":"检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]","type":"rate_limit_error"}}`, ErrAccountLocked},
+		{429, `{"code":200103,"message":"limiter_request_error","details":"当前访问人数较多或请求过于频繁，请稍后再试或切换其他模型 [200103]"}`, ErrSoftRate},
+		// 错误码被改写、只剩中文句式时也要认出来。
+		{429, `{"message":"检测到异常调用，账号已临时限制使用"}`, ErrAccountLocked},
 	}
 	for _, tc := range cases {
 		got := Classify(tc.status, tc.body)
 		if got != tc.want {
 			t.Fatalf("Classify(%d, %q) = %s, want %s", tc.status, tc.body, got, tc.want)
 		}
+	}
+}
+
+func TestClassifyDoesNotBlameAccountForLimiter(t *testing.T) {
+	// 反向误判的代价：把 200103 当封号，会让一个完全健康的号白关 4 小时；
+	// 一个客户端几秒内连撞几次，就能把整池按小时锁死。
+	//
+	// 这些报文全部来自实测或上游固定文案，必须落在 soft_rate。
+	for _, body := range []string{
+		`{"code":200103,"message":"limiter_request_error"}`,
+		`{"code":200103,"message":"limiter_request_error","details":"当前访问人数较多或请求过于频繁，请稍后再试或切换其他模型 [200103]"}`,
+		`{"message":"request exceed max time, retry after:0s"}`,
+		`{"message":"rate limit exceeded, retry later"}`,
+		`{"message":"too many requests"}`,
+		`{}`,
+	} {
+		if got := Classify(429, body); got != ErrSoftRate {
+			t.Fatalf("Classify(429, %q) = %s，期望 soft_rate（不能误判成封号）", body, got)
+		}
+	}
+}
+
+func TestClassifyErrorTextSeparatesLockFromLimiter(t *testing.T) {
+	// 流内错误帧没有 HTTP 状态码，只能靠正文。200109 的正文里带着
+	// "type":"rate_limit_error"——若先判限流，封号会被降级成十几秒退避，
+	// 于是每 15 秒去撞一次已经关上的门。
+	lock := `{"error":{"code":200109,"message":"检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]","type":"rate_limit_error"}}`
+	if got := classifyErrorText(lock); got != ErrAccountLocked {
+		t.Fatalf("流内 200109 被判成 %s，期望 account_locked", got)
+	}
+	limiter := `{"error":{"code":200103,"message":"limiter_request_error","details":"请求过于频繁 [200103]"}}`
+	if got := classifyErrorText(limiter); got != ErrSoftRate {
+		t.Fatalf("流内 200103 被判成 %s，期望 soft_rate", got)
+	}
+}
+
+// TestPublicErrorHidesLockKind 守住「对外只有一种 429 文案」。
+//
+// 封号与限流在网关内部处置完全不同（4h 冷却 + 告警 vs 不罚号），但对调用方
+// 必须一字不差：否则客户端会去猜「等 15 秒」还是「等 4 小时」，两种猜法都会
+// 让它继续重试一个已经不可用的账号。
+func TestPublicErrorHidesLockKind(t *testing.T) {
+	lc, lt, lm := publicStreamError(ErrAccountLocked)
+	sc, st, sm := publicStreamError(ErrSoftRate)
+	if lc != sc || lt != st || lm != sm {
+		t.Fatalf("封号与限流的公开文案不一致: (%s,%s,%s) vs (%s,%s,%s)", lc, lt, lm, sc, st, sm)
+	}
+	if messageOf(ErrAccountLocked) != messageOf(ErrSoftRate) {
+		t.Fatalf("messageOf 不一致: %q vs %q", messageOf(ErrAccountLocked), messageOf(ErrSoftRate))
+	}
+}
+
+// TestClassifyLockRegardlessOfStatus 守「200109 不因状态码而改判」。
+//
+// 实测上游用 429 返回 200109，但判据不能绑死状态码：若改挂 403，落进
+// 认证分支会被判成 session_dead，连续三次直接禁用账号——而正确处置是
+// 等几小时（号还能用）。两种处置的运维动作完全不同（补号 vs 重新登录）。
+func TestClassifyLockRegardlessOfStatus(t *testing.T) {
+	body := `{"error":{"code":200109,"message":"检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复 [200109]"}}`
+	for _, status := range []int{429, 403, 400, 500} {
+		if got := Classify(status, body); got != ErrAccountLocked {
+			t.Fatalf("HTTP %d 的 200109 被判成 %s，期望 account_locked", status, got)
+		}
+	}
+	// HTTP 200 带错误体不走这里（那是流内错误帧，由 classifyErrorText 判），
+	// Classify 只对错误响应负责——别把 200 也拉进来，否则成功响应会被罚号。
+	if got := Classify(200, body); got != ErrNone {
+		t.Fatalf("HTTP 200 被判成 %s，期望 none", got)
+	}
+	// 反过来：普通 403（无 200109 特征）仍必须是 session_dead，
+	// 否则真过期的号会拿小时级冷却顶替「该重新登录」。
+	plain := `{"code":200003,"message":"authorization_verify_error"}`
+	if got := Classify(403, plain); got != ErrSessionDead {
+		t.Fatalf("普通 403 被判成 %s，期望 session_dead", got)
 	}
 }
 
