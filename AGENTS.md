@@ -48,6 +48,12 @@ tag 与 `latest`（默认分支）。
   `getComputedStyle(document.documentElement).getPropertyValue('--surface')` 非空、
   `.card` 的 `backgroundColor` 不是 `rgba(0, 0, 0, 0)`，明暗各看一遍。
   同理，注释里不要写 `*/` 相邻的字符组合。
+- 运行日志落盘（`internal/panel/logsink.go`）走独立协程 + 有界队列，队列满
+  **丢行不阻塞**：`Ring.Write` 在 `log.Printf` 的同步路径上，磁盘抖动不能反过来
+  拖慢请求；sink 自己的写失败也必须静默，用 `log.Printf` 报错会绕回 `Ring.Write`
+  形成回环刷屏。裁剪只删过期/超量文件，**绝不删正在写的当天文件**——删掉已打开
+  的文件在 Linux 上不报错，之后的数据写进孤儿 inode，日志静默消失。面板按日期
+  回看走 `?date=YYYY-MM-DD`，date 必须过 `^\d{4}-\d{2}-\d{2}$` 才能拼路径。
 - 账号表走「行签名 + 增量更新」（`accRowSig` / `renderAccounts`），不要退回
   `innerHTML = list.map(...)`：10 秒轮询整表重建会丢滚动位置、hover tooltip 和
   正在选中的文本。**新增会显示在行里的字段必须同时进签名**，否则会出现

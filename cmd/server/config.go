@@ -164,6 +164,11 @@ type Config struct {
 		RequestRetentionDays  int  `json:"request_retention_days"`
 		RequestArchiveMaxMB   int  `json:"request_archive_max_mb"`
 		RequestClientInfo     bool `json:"request_client_info"`
+		// AppLogEnabled 让面板「日志」页的内容同时落盘（data/logs/app-*.log）。
+		// 默认开：面板日志此前只有 500 行内存环，容器一重建就全丢。
+		AppLogEnabled       bool `json:"app_log_enabled"`
+		AppLogRetentionDays int  `json:"app_log_retention_days"`
+		AppLogMaxMB         int  `json:"app_log_max_mb"`
 	} `json:"logging"`
 
 	Server struct {
@@ -416,6 +421,9 @@ func defaults() *Config {
 	c.Logging.RequestRetentionDays = 7
 	c.Logging.RequestArchiveMaxMB = 100
 	c.Logging.RequestClientInfo = true
+	c.Logging.AppLogEnabled = true
+	c.Logging.AppLogRetentionDays = 7
+	c.Logging.AppLogMaxMB = 50
 	c.Server.ReadTimeout = "300s"
 	c.Server.RefreshSkewSeconds = 21600
 	c.Panel.Title = "小浣熊网关"
@@ -758,6 +766,12 @@ func applyDefaults(c *Config) {
 	if c.Logging.RequestArchiveMaxMB <= 0 {
 		c.Logging.RequestArchiveMaxMB = d.Logging.RequestArchiveMaxMB
 	}
+	if c.Logging.AppLogRetentionDays <= 0 {
+		c.Logging.AppLogRetentionDays = d.Logging.AppLogRetentionDays
+	}
+	if c.Logging.AppLogMaxMB <= 0 {
+		c.Logging.AppLogMaxMB = d.Logging.AppLogMaxMB
+	}
 	if c.Server.ReadTimeout == "" {
 		c.Server.ReadTimeout = d.Server.ReadTimeout
 	}
@@ -1096,6 +1110,9 @@ func changedRestartFields(oldCfg, newCfg *Config) []string {
 		{"logging.request_archive_enabled", boolStr(oldCfg.Logging.RequestArchiveEnabled), boolStr(newCfg.Logging.RequestArchiveEnabled)},
 		{"logging.request_retention_days", itoa(oldCfg.Logging.RequestRetentionDays), itoa(newCfg.Logging.RequestRetentionDays)},
 		{"logging.request_archive_max_mb", itoa(oldCfg.Logging.RequestArchiveMaxMB), itoa(newCfg.Logging.RequestArchiveMaxMB)},
+		// 落盘开关在启动时决定 sink 是否建立，改它要重启；保留天数与上限走
+		// Ring.SetLogRetention 热更新，不进这张表。
+		{"logging.app_log_enabled", boolStr(oldCfg.Logging.AppLogEnabled), boolStr(newCfg.Logging.AppLogEnabled)},
 		{"server.read_timeout", oldCfg.Server.ReadTimeout, newCfg.Server.ReadTimeout},
 		{"login.app_name", oldCfg.Login.AppName, newCfg.Login.AppName},
 		{"models.include_upstream_hidden", optionalBool(oldCfg.Models.IncludeUpstreamHidden), optionalBool(newCfg.Models.IncludeUpstreamHidden)},

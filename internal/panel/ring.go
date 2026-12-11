@@ -6,6 +6,7 @@
 package panel
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,10 @@ type Ring struct {
 	full  bool
 	// partial 缓存没有以换行结尾的半行（一次 Write 可能只写半行）。
 	partial string
+	// sink 是可选的落盘目标（AttachFile 装上）。为 nil 时纯内存。
+	sink *logSink
+	// now 可注入：跨天轮转的测试没法等真实零点。
+	now func() time.Time
 }
 
 // NewRing 建一个容量为 size 的缓冲。
@@ -32,7 +37,73 @@ func NewRing(size int) *Ring {
 	if size <= 0 {
 		size = 500
 	}
-	return &Ring{lines: make([]LogLine, size)}
+	return &Ring{lines: make([]LogLine, size), now: time.Now}
+}
+
+// AttachFile 让日志同时落盘到 dir（app-YYYY-MM-DD.log，按天切分）。
+//
+// 返回错误只表示目录建不出来（权限/路径非法）；之后单次写失败静默，
+// 见 logsink.go 的说明。重复调用会先停掉旧的 sink。
+func (r *Ring) AttachFile(dir string, retentionDays, maxMB int) error {
+	if r == nil {
+		return nil
+	}
+	s, err := newLogSink(dir, retentionDays, maxMB)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	old := r.sink
+	r.sink = s
+	r.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	return nil
+}
+
+// SetLogRetention 热更新落盘保留策略（面板保存配置后调用）。未落盘时是空操作。
+func (r *Ring) SetLogRetention(retentionDays, maxMB int) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	s := r.sink
+	r.mu.Unlock()
+	if s != nil {
+		s.setRetention(retentionDays, maxMB)
+	}
+}
+
+// ReadDay 读某一天的历史日志（面板「日志」页按日期回看）。
+func (r *Ring) ReadDay(date string, limit int) ([]LogLine, error) {
+	if r == nil {
+		return nil, fmt.Errorf("日志缓冲未初始化")
+	}
+	r.mu.Lock()
+	s := r.sink
+	r.mu.Unlock()
+	if s == nil {
+		return nil, fmt.Errorf("运行日志未落盘")
+	}
+	return s.readDay(date, limit)
+}
+
+// Close 停掉落盘协程并冲刷队列。可重复调用；之后的写入只进内存。
+//
+// 不把 sink 置 nil：进程退出前用户可能还想在面板里翻历史文件，
+// ReadDay 依赖这个指针。写盘协程退出后的 enqueue 只是往有界 channel
+// 里填，满了丢弃，不会 panic（channel 从不 close）。
+func (r *Ring) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	s := r.sink
+	r.mu.Unlock()
+	if s != nil {
+		s.close()
+	}
 }
 
 // Write 实现 io.Writer。
@@ -64,10 +135,14 @@ func (r *Ring) Write(p []byte) (int, error) {
 }
 
 func (r *Ring) pushLocked(line string) {
-	r.lines[r.next] = LogLine{Time: time.Now().Format("15:04:05"), Text: line}
+	at := r.now()
+	r.lines[r.next] = LogLine{Time: at.Format("15:04:05"), Text: line}
 	r.next = (r.next + 1) % len(r.lines)
 	if r.next == 0 {
 		r.full = true
+	}
+	if r.sink != nil {
+		r.sink.enqueue(at, line)
 	}
 }
 

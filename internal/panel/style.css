@@ -785,6 +785,18 @@ textarea {
 #config-editor { min-height: 56vh; margin: 0 16px 12px; width: calc(100% - 32px); }
 #config-msg { padding: 0 16px 14px; }
 input[type="checkbox"] { accent-color: var(--accent); }
+/* 日期选择（日志回看）：宽度跟随内容，不占满一行。 */
+input[type="date"] {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 8px;
+  background: var(--surface);
+  outline: none;
+}
+input[type="date"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 select { appearance: none; background-image: none; cursor: pointer; }
 input::placeholder, textarea::placeholder { color: var(--ink-3); }
 

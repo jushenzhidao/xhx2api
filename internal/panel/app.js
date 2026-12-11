@@ -301,9 +301,19 @@
   }
 
   async function loadLogs() {
-    const data = await api("/panel/api/logs?limit=300");
+    const date = ($("#logs-date") || {}).value || "";
+    const q = date ? `&date=${encodeURIComponent(date)}` : "";
+    const data = await api(`/panel/api/logs?limit=300${q}`);
     if (!data) return;
     state.logs = data.lines || [];
+    const hint = $("#logs-source");
+    if (hint) {
+      if (data.source === "file") {
+        hint.textContent = data.error ? `历史 · ${data.error}` : `历史 · ${data.date}（落盘文件）`;
+      } else {
+        hint.textContent = "实时 · 内存";
+      }
+    }
     renderLogs();
   }
 
@@ -1047,12 +1057,15 @@
       ],
     },
     {
-      title: "请求归档",
+      title: "日志与归档",
       fields: [
         { path: "logging.request_archive_enabled", label: "记录请求", type: "bool" },
         { path: "logging.request_retention_days", label: "保留天数", type: "number" },
         { path: "logging.request_archive_max_mb", label: "上限（MB）", type: "number" },
         { path: "logging.request_client_info", label: "记录客户端信息", type: "bool" },
+        { path: "logging.app_log_enabled", label: "运行日志落盘", type: "bool", restart: true, hint: "写 data/logs/app-YYYY-MM-DD.log；关闭后改完需重启" },
+        { path: "logging.app_log_retention_days", label: "日志保留天数", type: "number" },
+        { path: "logging.app_log_max_mb", label: "日志上限（MB）", type: "number" },
       ],
     },
     {
@@ -2155,6 +2168,14 @@
   // 日志自动刷新
   $("#logs-auto").addEventListener("change", () => {
     if ($("#logs-auto").checked) startLogTimer(); else stopLogTimer();
+  });
+
+  // 选日期 = 回看历史文件；自动刷新会 3 秒后把历史覆盖成实时，必须同时关掉。
+  $("#logs-date").addEventListener("change", () => {
+    const picking = !!$("#logs-date").value;
+    $("#logs-auto").checked = !picking;
+    if (picking) stopLogTimer(); else startLogTimer();
+    loadLogs().catch(() => {});
   });
 
   function startLogTimer() {

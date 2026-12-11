@@ -244,8 +244,11 @@
       <section class="pane" id="pane-logs">
         <div class="panel">
           <div class="panel-head">
-            <h2>运行日志</h2>
-            <label class="switch"><input type="checkbox" id="logs-auto" checked> 自动刷新</label>
+            <h2>运行日志 <span class="hint" id="logs-source">实时 · 内存</span></h2>
+            <div class="row-actions">
+              <input type="date" id="logs-date" title="选日期回看落盘的历史日志；清空回到实时">
+              <label class="switch"><input type="checkbox" id="logs-auto" checked> 自动刷新</label>
+            </div>
           </div>
           <pre class="logbox" id="logbox"></pre>
         </div>

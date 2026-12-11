@@ -481,7 +481,20 @@ func (p *Panel) modelsRefresh(w http.ResponseWriter, r *http.Request) {
 
 func (p *Panel) logsHandler(w http.ResponseWriter, r *http.Request) {
 	limit := queryInt(r, "limit", 200)
-	writeJSON(w, http.StatusOK, map[string]any{"lines": p.logs.Snapshot(limit)})
+	// ?date=YYYY-MM-DD 读历史文件；不带则返回内存环（实时）。
+	// 两种来源分开标注，前端要能说清「你看到的是不是重启前的东西」。
+	if date := strings.TrimSpace(r.URL.Query().Get("date")); date != "" {
+		lines, err := p.logs.ReadDay(date, limit)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"lines": []any{}, "source": "file", "date": date, "error": err.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"lines": lines, "source": "file", "date": date})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lines": p.logs.Snapshot(limit), "source": "live"})
 }
 
 func (p *Panel) requests(w http.ResponseWriter, r *http.Request) {

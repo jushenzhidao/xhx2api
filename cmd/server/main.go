@@ -191,6 +191,17 @@ func main() {
 
 	// 面板。
 	panelStarted := time.Now()
+	// 运行日志的落盘目标要在 panel.New 之前建好：面板持有同一个 Ring，
+	// 之后 log.SetOutput 也镜像到它，两条路（log.Printf / 业务事件）都进文件。
+	logRing := panel.NewRing(500)
+	if cfg.Logging.AppLogEnabled {
+		logDir := stateSibling(cfg.StateFile, "logs")
+		if err := logRing.AttachFile(logDir, cfg.Logging.AppLogRetentionDays, cfg.Logging.AppLogMaxMB); err != nil {
+			log.Printf("WARN: 运行日志落盘不可用（%v），仅保留内存缓冲", err)
+		} else {
+			defer logRing.Close()
+		}
+	}
 	pn := panel.New(panel.Config{
 		Pool: p, Upstream: up, Scheduler: sch,
 		AuthDir: cfg.AuthDir, APIKey: cfg.APIKey, Live: live, Version: version.String(),
@@ -211,7 +222,7 @@ func main() {
 			if err != nil {
 				return nil, err
 			}
-			applyHotConfig(next, live, p, up, rec, requestLog, sch)
+			applyHotConfig(next, live, p, up, rec, requestLog, sch, logRing)
 			return restart, nil
 		},
 		Usage: rec, RequestLog: requestLog,
@@ -225,7 +236,7 @@ func main() {
 		AppName:      cfg.Login.AppName,
 		ClientDirs:   cfg.Import.ClientDirs,
 		DefaultModel: cfg.DefaultModel, Aliases: cfg.Aliases,
-		Logs:      panel.NewRing(500),
+		Logs:      logRing,
 		StartedAt: panelStarted,
 	})
 	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
@@ -313,7 +324,7 @@ func main() {
 
 // applyHotConfig 把能热改的字段应用到运行中的对象。
 func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.Client,
-	rec *usage.Recorder, requestLog *reqlog.Recorder, sch *scheduler.Scheduler) {
+	rec *usage.Recorder, requestLog *reqlog.Recorder, sch *scheduler.Scheduler, logs *panel.Ring) {
 	text, _ := prompt.LoadText(c.Prompt.File)
 	live.Store(livecfg.Snapshot{
 		APIKey: c.APIKey, SoftCooldown: int64(c.softRateDur),
@@ -373,6 +384,9 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 			}
 		})
 	}
+	// 落盘的保留策略与请求归档一样属于「改了就该立即生效」的参数；
+	// 开关本身要重建 sink，留在 restartKeys 里。
+	logs.SetLogRetention(c.Logging.AppLogRetentionDays, c.Logging.AppLogMaxMB)
 	log.Printf("配置已热更新：密钥=%s 策略=%s 软冷却=%s", maskKey(c.APIKey), strategy, c.Cooldown.SoftRate)
 }
 

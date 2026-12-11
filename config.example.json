@@ -90,7 +90,10 @@
     "request_archive_enabled": true,
     "request_retention_days": 7,
     "request_archive_max_mb": 100,
-    "request_client_info": true
+    "request_client_info": true,
+    "app_log_enabled": true,
+    "app_log_retention_days": 7,
+    "app_log_max_mb": 50
   },
   "server": {
     "read_timeout": "300s",

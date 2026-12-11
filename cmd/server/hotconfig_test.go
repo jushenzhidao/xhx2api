@@ -41,7 +41,7 @@ func TestApplyHotConfigPushesSchedule(t *testing.T) {
 	c.Schedule.NewAccountGraceDays = 7
 	c.Schedule.IncludeDisabledInTasks = true
 
-	applyHotConfig(c, live, p, up, rec, requestLog, sch)
+	applyHotConfig(c, live, p, up, rec, requestLog, sch, nil)
 
 	got := sch.Config()
 	if got.CheckinEnabled {
@@ -79,7 +79,7 @@ func TestApplyHotConfigKeepsHoursWhenCleared(t *testing.T) {
 	})
 
 	c := &Config{} // 小时列表为空
-	applyHotConfig(c, live, p, up, usage.New(""), reqlog.New(reqlog.Config{}), sch)
+	applyHotConfig(c, live, p, up, usage.New(""), reqlog.New(reqlog.Config{}), sch, nil)
 
 	if got := sch.Config(); len(got.CheckinHours) != 1 || got.CheckinHours[0] != 9 {
 		t.Errorf("空列表应保留原值 9，实得 %v", got.CheckinHours)
